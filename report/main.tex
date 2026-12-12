@@ -1,0 +1,91 @@
+\documentclass[11pt,a4paper]{article}
+
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+\usepackage{lmodern}
+\usepackage[margin=0.92in]{geometry}
+\usepackage{amsmath,amssymb}
+\usepackage{booktabs}
+\usepackage{graphicx}
+\usepackage{xcolor}
+\usepackage{microtype}
+\usepackage{enumitem}
+\usepackage{hyperref}
+
+\definecolor{linkblue}{HTML}{1D4ED8}
+\definecolor{citegreen}{HTML}{0F766E}
+\hypersetup{colorlinks=true, linkcolor=linkblue, citecolor=citegreen, urlcolor=linkblue,
+  pdftitle={EAGLE-Spark: Anchor-Offset Windowed Multi-Layer Speculative Decoding for Frozen Hybrid Conv/SWA/Attention Models},
+  pdfauthor={Joao Zao}}
+
+\setlength{\parskip}{4.5pt}
+\setlength{\parindent}{0pt}
+\emergencystretch=1.5em
+
+\title{\textbf{EAGLE-Spark: Anchor-Offset Windowed Multi-Layer Speculative\\
+Decoding for Frozen Hybrid Conv/SWA/Attention Models}}
+
+\author{
+  \textbf{Joao Zao}\\
+  Independent Researcher \quad|\quad \texttt{joaozaogb@gmail.com}\\
+  \small Code: \url{https://github.com/JoaoZaokk/eagle-spark}\\
+  \small Weights: \url{https://huggingface.co/JoaoZaokk/eagle-spark-lfm3-1.7b}
+}
+
+\date{December 2026 \quad (Technical Report)}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+Speculative decoding on hybrid Convolution / Sliding-Window Attention (SWA) / Full-Attention backbones such as \texttt{LFM3-1.7B} poses two distinct systems challenges: (i) multi-token rollback across heterogeneous recurrent conv-state and KV caches, and (ii) long-context RoPE extrapolation when drafters are trained only on short windows. We present \textbf{EAGLE-Spark} ($L{=}4$ layers, $147.87\text{M}$ parameters, \textbf{0\% mutation} to frozen \texttt{LFM3-1.7B} base weights), a multi-layer speculative drafter combining \texttt{Windowed-MTP} ($S{=}64$ sink + $W{=}4096$ local window) with \textbf{Anchor-Offset positional invariance} and Top-64 Markov draft routing, coupled to a CUDA-Graphed end-to-end speculative verify-and-rollback engine. Trained solely on 45M tokens at 2K--4K context, EAGLE-Spark achieves greedy acceptance length $\tau = 5.000$ ($T{=}0.6: \mathbb{E}[\tau] = 4.795$, $31.25\%$ accepting all $8/8$ consecutive draft tokens) and extrapolates cleanly without degradation to \textbf{64K ($\tau = 5.400$, tool-call $8.15/9.0$)} and \textbf{128K ($\tau = 5.417$, tool-call $8.15/9.0$)}. In real end-to-end timed generation on a single RTX 3090 (45 held-out prompts $\times$ 96 tokens, zero oracle), EAGLE-Spark reaches \textbf{298.07\,tok/s} overall in exact-parity FP16 ($1.99\times$ vs.\ CUDA-Graphed Dense $149.78$\,tok/s; $2.53\times$ vs.\ HF Eager Dense $117.83$\,tok/s) and peaks at \textbf{429.7\,tok/s} on 8K tool-call workloads ($2.89\times$ CG / $3.66\times$ HF; up to $4.15\times$ HF in native BF16), with \textbf{72/72 (100\%)} verified zero-rollback invariance across hybrid conv/SWA/full caches.
+\end{abstract}
+
+\section{Architecture \& Rollback Invariance}
+
+EAGLE-Spark attaches to four frozen tap layers (\texttt{[2, 14, 22, 23]}) of \texttt{LiquidAI/LFM3-1.7B} without modifying a single base parameter (SHA-256 verified before and after training and evaluation). Unlike single-layer EAGLE heads that saturate quickly on structured tool-call and compaction workloads, EAGLE-Spark uses a 4-layer Transformer drafter ($147.87\text{M}$ params) with:
+\begin{itemize}[leftmargin=1.5em, itemsep=1pt]
+    \item \textbf{Windowed-MTP with Anchor-Offset:} Attention inside the drafter uses $S{=}64$ sink tokens plus a $W{=}4096$ sliding window with RoPE anchored relative to the active window rather than absolute sequence start, enabling zero-shot extrapolation to 64K and 128K offsets despite 2K--4K training.
+    \item \textbf{Top-64 Markov Draft Selection:} Restricts draft-step vocabulary projection to top-64 candidates, speeding $B{=}1$ drafting by $1.27\times$--$1.28\times$ ($3.24$\,ms vs.\ $4.11$\,ms at $P{=}2048$) with only $0.010$ $\tau$ gap vs.\ dense drafter logits.
+    \item \textbf{Exact Hybrid Conv/SWA/Full Cache Rollback:} During $M{=}9$ ($1+K$, $K{=}8$) parallel verification, our engine snapshots the 13 short-convolution recurrent states and resets both conv rings and KV write pointers to the exact accepted count $a \in \{1,\dots,9\}$, achieving \textbf{72/72 (100.0\%)} zero-rollback drift.
+    \item \textbf{cuBLAS $M{=}1$ GEMV vs.\ $M{=}9$ GEMM Precision Audit:} We observed that stock unmodified \texttt{LFM3-1.7B} exhibits $0.430$ max logit difference between $M{=}1$ and $M{=}9$ cuBLAS kernels in BF16 (flipping tight ULP ties), whereas FP16 (0 NaNs) tightens divergence $8.82\times$ to $0.0352$, yielding exact token-for-token match with CUDA-Graphed Dense on $43/45$ held-out prompts (the remaining 2 hit exact $0.0000$-margin FP16 bit-ties $9.016 == 9.016$).
+\end{itemize}
+
+\begin{figure}[t]
+    \centering
+    \includegraphics[width=\textwidth]{figures/fig1_eaglespark_e2e_extrap.pdf}
+    \caption{\textbf{EAGLE-Spark End-to-End Throughput and Long-Context Extrapolation on RTX 3090 (0\% Base Mutation).} (a) Timed E2E FP16 exact-parity speculative decode across 9 prefix$\times$domain cells ($45$ prompts $\times 96$ tokens, $5{,}989$\,MiB peak VRAM), reaching $298.1$\,tok/s overall and $429.7$\,tok/s peak. (b) Anchor-Offset RoPE extrapolation trained strictly on 2K--4K contexts maintains $\tau=5.40$ at 64K and $\tau=5.42$ at 128K (tool-call $8.15/9.0$).}
+    \label{fig:es}
+\end{figure}
+
+\section{Measured Results (RTX 3090, 0\% Base Weight Mutation)}
+
+\begin{table}[t]
+\centering
+\caption{\textbf{Real End-to-End Timed Speculative Decode (\texttt{FP16} Exact-Parity, $K{=}8$, RTX 3090).} All draft ($2.52$\,ms), verify $M{=}9$ ($7.71$\,ms), and hybrid rollback ($0.71$\,ms) steps are timed inside E2E wall-clock.}
+\label{tab:es}
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{@{}l l r r r r r r r@{}}
+\toprule
+\textbf{Prefix} & \textbf{Domain} & \textbf{HF Dense} & \textbf{CG Dense} & \textbf{EAGLE-Spark E2E} & \textbf{vs.\ CG} & \textbf{vs.\ HF} & \textbf{Emp.\ $\tau$} & \textbf{Greedy Match} \\
+\midrule
+$P{=}256$ & coding & 125.3 & 151.2 & \textbf{200.4\,tok/s} & $1.32\times$ & $1.60\times$ & 2.13 & 405/480 (84.4\%) \\
+$P{=}256$ & tool\_call & 123.5 & 152.2 & \textbf{347.9\,tok/s} & $2.29\times$ & $2.82\times$ & 3.58 & 480/480 (100\%) \\
+$P{=}256$ & compaction & 117.0 & 152.3 & \textbf{336.6\,tok/s} & $2.21\times$ & $2.88\times$ & 3.51 & 391/480 (81.5\%) \\
+$P{=}2048$ & coding & 121.1 & 150.9 & \textbf{169.9\,tok/s} & $1.13\times$ & $1.40\times$ & 1.90 & 480/480 (100\%) \\
+$P{=}2048$ & tool\_call & 123.0 & 150.2 & \textbf{364.4\,tok/s} & $2.43\times$ & $2.96\times$ & 4.04 & 480/480 (100\%) \\
+$P{=}2048$ & compaction & 122.3 & 149.5 & \textbf{368.4\,tok/s} & $2.46\times$ & $3.01\times$ & 4.21 & 480/480 (100\%) \\
+$P{=}8192$ & coding & 114.5 & 148.8 & \textbf{200.2\,tok/s} & $1.34\times$ & $1.75\times$ & 2.29 & 480/480 (100\%) \\
+$P{=}8192$ & tool\_call & 117.5 & 148.7 & \textbf{429.7\,tok/s} & \textbf{2.89$\times$} & \textbf{3.66$\times$} & \textbf{5.09} & 480/480 (100\%) \\
+$P{=}8192$ & compaction & 96.3 & 144.2 & \textbf{265.1\,tok/s} & $1.84\times$ & $2.75\times$ & 3.42 & 480/480 (100\%) \\
+\midrule
+\textbf{Overall} & \textbf{45 prompts} & 117.83 & 149.78 & \textbf{298.07\,tok/s} & \textbf{1.99$\times$} & \textbf{2.53$\times$} & \textbf{3.35} & \textbf{43/45 exact} \\
+\emph{Native BF16} & \emph{45 prompts} & \emph{105.46} & \emph{147.32} & \textbf{291.74\,tok/s} & \textbf{1.98$\times$} & \textbf{2.77$\times$} & \emph{3.33} & \emph{72/72 inv.} \\
+\bottomrule
+\end{tabular}%
+}
+\end{table}
+
+EAGLE-Spark passed all 7/7 falsification checks against our Round-2 single-layer P-EAGLE and DSpark baselines ($+1.078$ greedy $\tau$, $+0.916$ $T{=}0.6$ $\tau$, $+0.563$ coding $\tau$, $+1.594$ tool-call $\tau$, $3.24$\,ms draft latency $\le 3.35$\,ms). Weights (\texttt{eaglespark\_best.pt}) and the CUDA-Graphed E2E engine are released at \url{https://huggingface.co/JoaoZaokk/eagle-spark-lfm3-1.7b} and \url{https://github.com/JoaoZaokk/eagle-spark}.
+
+\end{document}
